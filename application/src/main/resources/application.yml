@@ -1,0 +1,14 @@
+server:
+  address: ${SDN_BIND:127.0.0.1}
+  port: ${SDN_PORT:5000}
+  error:
+    include-message: never
+
+sdn:
+  onos-url: ${ONOS_URL:http://127.0.0.1:8181/onos/v1}
+  username: ${ONOS_USERNAME:onos}
+  password: ${ONOS_PASSWORD:rocks}
+  token: ${SDN_TOKEN:}
+  refresh-ms: ${SDN_REFRESH_MS:5000}
+  request-timeout: 3s
+  confirmation-timeout: 8s

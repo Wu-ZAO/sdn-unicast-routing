@@ -1,0 +1,250 @@
+package org.example;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import org.onlab.packet.ARP;
+import org.onlab.packet.Ethernet;
+import org.onlab.packet.Ip4Address;
+import org.onlab.packet.MacAddress;
+import org.onosproject.core.ApplicationId;
+import org.onosproject.core.CoreService;
+import org.onosproject.net.DeviceId;
+import org.onosproject.net.PortNumber;
+import org.onosproject.net.flow.DefaultTrafficSelector;
+import org.onosproject.net.flow.DefaultTrafficTreatment;
+import org.onosproject.net.flow.TrafficSelector;
+import org.onosproject.net.flow.TrafficTreatment;
+import org.onosproject.net.packet.DefaultOutboundPacket;
+import org.onosproject.net.packet.InboundPacket;
+import org.onosproject.net.packet.OutboundPacket;
+import org.onosproject.net.packet.PacketContext;
+import org.onosproject.net.packet.PacketPriority;
+import org.onosproject.net.packet.PacketProcessor;
+import org.onosproject.net.packet.PacketService;
+import org.osgi.service.component.annotations.Activate;
+import org.osgi.service.component.annotations.Component;
+import org.osgi.service.component.annotations.Deactivate;
+import org.osgi.service.component.annotations.Reference;
+import org.osgi.service.component.annotations.ReferenceCardinality;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.ByteBuffer;
+import java.time.Duration;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+
+@Component(immediate = true)
+public class AppComponent {
+
+    private final Logger log = LoggerFactory.getLogger(getClass());
+
+    // 依赖注入服务
+    @Reference(cardinality = ReferenceCardinality.MANDATORY)
+    protected CoreService coreService;
+
+    @Reference(cardinality = ReferenceCardinality.MANDATORY)
+    protected PacketService packetService;
+
+    private ApplicationId appId;
+    private ArpProcessor processor = new ArpProcessor();
+
+    // 关键点1：独立的线程池处理 HTTP 请求，防止阻塞 Packet 处理线程
+    private ExecutorService httpExecutor;
+    private HttpClient httpClient;
+
+    private final URI callback = URI.create(System.getenv().getOrDefault(
+            "SDN_ARP_URL", "http://host.docker.internal:5000/api/report/arp"));
+    private final String token = System.getenv().getOrDefault("SDN_TOKEN", "");
+
+    @Activate
+    protected void activate() {
+        appId = coreService.registerApplication("org.example.arp");
+        httpExecutor = new ThreadPoolExecutor(5, 5, 0, TimeUnit.SECONDS,
+                new ArrayBlockingQueue<>(64), (event, pool) -> log.warn("ARP callback queue full"));
+        httpClient = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).build();
+
+        // 关键点2：注册处理器，优先级设为 HIGH (2)，确保在 Fwd 模块之前拦截
+        packetService.addProcessor(processor, PacketProcessor.director(2));
+
+        // 关键点3：向 OpenFlow 交换机申请拦截 ARP 包
+        requestIntercepts();
+
+        log.info("SDN ARP bridge started");
+    }
+
+    @Deactivate
+    protected void deactivate() {
+        withdrawIntercepts();
+        packetService.removeProcessor(processor);
+        httpExecutor.shutdownNow();
+        log.info("ARP 反应式上报应用已停止");
+    }
+
+    // 申请拦截 ARP
+    private void requestIntercepts() {
+        TrafficSelector.Builder selector = DefaultTrafficSelector.builder();
+        selector.matchEthType(Ethernet.TYPE_ARP);
+        // 使用 REACTIVE 优先级，告诉 ONOS 这个包很重要
+        packetService.requestPackets(selector.build(), PacketPriority.REACTIVE, appId);
+    }
+
+    private void withdrawIntercepts() {
+        TrafficSelector.Builder selector = DefaultTrafficSelector.builder();
+        selector.matchEthType(Ethernet.TYPE_ARP);
+        packetService.cancelPackets(selector.build(), PacketPriority.REACTIVE, appId);
+    }
+
+    // --- 内部类：包处理器 ---
+    private class ArpProcessor implements PacketProcessor {
+        @Override
+        public void process(PacketContext context) {
+            // 如果包已经被处理过，跳过
+            if (context.isHandled()) {
+                return;
+            }
+
+            InboundPacket pkt = context.inPacket();
+            Ethernet ethPkt = pkt.parsed();
+
+            // 双重检查：只处理 ARP
+            if (ethPkt == null || ethPkt.getEtherType() != Ethernet.TYPE_ARP) {
+                return;
+            }
+
+            // 回调协议没有 VLAN 和操作码字段，只上报无标签的 IPv4 ARP 请求。
+            if (!(ethPkt.getPayload() instanceof ARP) || ethPkt.getVlanID() != Ethernet.VLAN_UNTAGGED) {
+                return;
+            }
+            ARP arp = (ARP) ethPkt.getPayload();
+            if (arp.getOpCode() != ARP.OP_REQUEST || arp.getProtocolType() != ARP.PROTO_TYPE_IP
+                    || arp.getHardwareType() != ARP.HW_TYPE_ETHERNET
+                    || arp.getHardwareAddressLength() != 6 || arp.getProtocolAddressLength() != 4) {
+                return;
+            }
+
+            // 提取关键元数据 (Data Plane Info)
+            DeviceId dpid = pkt.receivedFrom().deviceId();
+            PortNumber port = pkt.receivedFrom().port();
+
+            // 提取地址信息 (Host Info)
+            // 注意：这里要做 try-catch 防止解析异常，这里简化处理
+            Ip4Address srcIp = Ip4Address.valueOf(arp.getSenderProtocolAddress());
+            MacAddress srcMac = MacAddress.valueOf(arp.getSenderHardwareAddress());
+            if (!srcMac.equals(ethPkt.getSourceMAC())) {
+                return;
+            }
+            Ip4Address dstIp = Ip4Address.valueOf(arp.getTargetProtocolAddress());
+
+            log.info("拦截到 ARP: SRC[{}/{}] -> DST[{}] @ {}", srcIp, srcMac, dstIp, dpid);
+
+            // 关键点4：异步提交给 HTTP 线程池
+            httpExecutor.execute(() -> sendToMicroservice(dpid, port, srcIp, srcMac, dstIp));
+
+            // 关键点5：阻断泛洪！(Close Broadcast)
+            // context.block() 会阻止这个包继续传递给其他 App（如 Fwd），也就不会被 flood
+            context.block();
+        }
+    }
+
+    // --- 辅助方法：发送 HTTP 请求 ---
+    private void sendToMicroservice(DeviceId dpid, PortNumber port, Ip4Address srcIp, MacAddress srcMac, Ip4Address dstIp) {
+        try {
+            // 1. 构建 JSON
+            ObjectMapper mapper = new ObjectMapper();
+            ObjectNode json = mapper.createObjectNode();
+            json.put("dpid", dpid.toString());
+            json.put("port", port.toString());
+            json.put("src_ip", srcIp.toString());
+            json.put("src_mac", srcMac.toString());
+            json.put("dst_ip", dstIp.toString());
+
+            String jsonBody = json.toString();
+
+            // 2. 发送请求 (Java 11 HttpClient)
+            HttpRequest request = HttpRequest.newBuilder(callback)
+                    .timeout(Duration.ofSeconds(15))
+                    .header("X-SDN-Token", token)
+                    .header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString(jsonBody))
+                    .build();
+
+            // 3. 等待响应（这里是异步线程内，所以可以同步等待）
+            HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+
+            if (response.statusCode() == 200) {
+                log.info("微服务处理成功: " + response.body());
+                // 解析响应，查看是否有 Packet-Out 指令
+                JsonNode responseJson = mapper.readTree(response.body());
+                if (responseJson.has("action") && "packet-out".equals(responseJson.get("action").asText())) {
+                    JsonNode reply = responseJson.path("payload");
+                    if (dpid.toString().equals(reply.path("dpid").asText())
+                            && port.toString().equals(reply.path("port").asText())
+                            && srcMac.toString().equalsIgnoreCase(reply.path("dst_mac").asText())
+                            && srcIp.toString().equals(reply.path("dst_ip").asText())
+                            && dstIp.toString().equals(reply.path("src_ip").asText())
+                            && !httpExecutor.isShutdown()) {
+                        handlePacketOutInstruction(reply);
+                    }
+                }
+            } else {
+                log.warn("微服务返回错误: " + response.statusCode());
+            }
+
+        } catch (Exception e) {
+            log.error("上报微服务失败: " + e.getMessage());
+        }
+    }
+
+    private void handlePacketOutInstruction(JsonNode payload) {
+        try {
+            DeviceId dpid = DeviceId.deviceId(payload.get("dpid").asText());
+            PortNumber port = PortNumber.portNumber(payload.get("port").asText());
+            String type = payload.get("type").asText();
+
+            if ("ARP_REPLY".equals(type)) {
+                MacAddress srcMac = MacAddress.valueOf(payload.get("src_mac").asText());
+                Ip4Address srcIp = Ip4Address.valueOf(payload.get("src_ip").asText());
+                MacAddress dstMac = MacAddress.valueOf(payload.get("dst_mac").asText());
+                Ip4Address dstIp = Ip4Address.valueOf(payload.get("dst_ip").asText());
+
+                // 构造 ARP Reply
+                Ethernet ethReply = new Ethernet();
+                ethReply.setSourceMACAddress(srcMac);
+                ethReply.setDestinationMACAddress(dstMac);
+                ethReply.setEtherType(Ethernet.TYPE_ARP);
+
+                ARP arpReply = new ARP();
+                arpReply.setOpCode(ARP.OP_REPLY);
+                arpReply.setProtocolType(ARP.PROTO_TYPE_IP);
+                arpReply.setHardwareType(ARP.HW_TYPE_ETHERNET);
+                arpReply.setProtocolAddressLength((byte) 4);
+                arpReply.setHardwareAddressLength((byte) 6);
+                arpReply.setSenderHardwareAddress(srcMac.toBytes());
+                arpReply.setSenderProtocolAddress(srcIp.toOctets());
+                arpReply.setTargetHardwareAddress(dstMac.toBytes());
+                arpReply.setTargetProtocolAddress(dstIp.toOctets());
+
+                ethReply.setPayload(arpReply);
+
+                emitPacket(dpid, port, ethReply);
+            }
+        } catch (Exception e) {
+            log.error("Packet-Out 执行失败: " + e.getMessage());
+        }
+    }
+
+    private void emitPacket(DeviceId dpid, PortNumber port, Ethernet eth) {
+        TrafficTreatment treatment = DefaultTrafficTreatment.builder().setOutput(port).build();
+        OutboundPacket packet = new DefaultOutboundPacket(dpid, treatment, ByteBuffer.wrap(eth.serialize()));
+        packetService.emit(packet);
+        log.info("已发送 Packet-Out 到: {}/{}", dpid, port);
+    }
+}
